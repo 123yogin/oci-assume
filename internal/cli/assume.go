@@ -267,11 +267,11 @@ func humanLine(p ociconfig.Profile, a ensure.Action, d *deps) string {
 	}
 	now := d.now()
 	s += " · " + expiresText(remaining(p, now))
-	if end := sessionEndOf(p, now); end.After(now) {
-		s += " · session ends " + clock(end, now)
-	}
 	if a != ensure.ActionNone {
 		s += " (" + string(a) + ")"
+	}
+	if end := sessionEndOf(p, now); end.After(now) {
+		s += " · session ends " + clock(end, now)
 	}
 	return s
 }

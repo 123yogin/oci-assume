@@ -6,13 +6,7 @@
 
 **Switch OCI CLI profiles and never refresh a session token by hand again.** Like Granted's `assume` for AWS, but for Oracle Cloud.
 
-```console
-$ oci-assume                      # pick a profile
-$ oci iam region list             # no --profile, no --auth, it just works
-$ oci-assume status
-PROFILE       REGION        EXPIRES  STATE
-dev           us-ashburn-1  52m      ● active
-```
+![oci-assume demo: pick a profile, it refreshes without a browser, switch region](docs/demo.gif)
 
 ## Install
 
