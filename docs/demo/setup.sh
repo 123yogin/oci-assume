@@ -6,7 +6,8 @@ go build -o "$D/bin/oci-assume" ./cmd/oci-assume || return 1
 b64u() { printf '%s' "$1" | base64 | tr '+/' '-_' | tr -d '=\n'; }
 tok() { # profile, minutes left, session minutes left
   mkdir -p "$D/sessions/$1"; now=$(date +%s)
-  end=$(LC_ALL=C date -u -r $((now + $3 * 60)) '+%a, %d %b %Y %H:%M:%S UTC')
+  t=$((now + $3 * 60)) f='+%a, %d %b %Y %H:%M:%S UTC'
+  end=$(LC_ALL=C date -u -r "$t" "$f" 2>/dev/null || LC_ALL=C date -u -d "@$t" "$f")  # BSD, then GNU
   printf '%s' "$end" > "$D/sessions/$1/sess_exp"
   printf 'eyJhbGciOiJub25lIn0.%s.sig' "$(b64u "$(printf '{"exp":%s,"sess_exp":"%s"}' $((now + $2 * 60)) "$end")")" > "$D/sessions/$1/token"
   chmod 600 "$D/sessions/$1/token"

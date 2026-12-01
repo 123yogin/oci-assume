@@ -52,4 +52,4 @@ CI covers the fake `oci` and the scheduler commands. Check these by hand against
 - [ ] **Windows 11 no flash:** leave the session idle for at least 1 hour and confirm no console window flashes when the task runs (it runs `oci-assume-bg.exe`).
 - [ ] **Windows 11 reboot:** reboot, log in, and confirm `schtasks /Query /TN oci-assume-refresh /V /FO LIST` shows a run after logon and the profile's expiry advanced.
 - [ ] **Brew caveats:** `brew install --cask 123yogin/tap/oci-assume` prints "Run `oci-assume setup` to finish installing."
-- [ ] **Demo:** record `docs/demo.gif` with `vhs docs/demo.tape`, then add it back to the top of the README.
+- [ ] **Demo:** re-record `docs/demo.gif` with `vhs docs/demo/demo.tape` if the output changed.
