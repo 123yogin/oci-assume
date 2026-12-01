@@ -1,9 +1,11 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 	"time"
@@ -12,10 +14,16 @@ import (
 
 	"github.com/123yogin/oci-assume/internal/ensure"
 	"github.com/123yogin/oci-assume/internal/ocicli"
+	"github.com/123yogin/oci-assume/internal/ociconfig"
+	"github.com/123yogin/oci-assume/internal/shell"
 	"github.com/123yogin/oci-assume/internal/state"
+	"github.com/123yogin/oci-assume/internal/token"
 )
 
 const notifyEvery = 24 * time.Hour
+
+// sessionWarn is how close to the hard session end a warning starts; above the 30m schedule so one run lands in it.
+const sessionWarn = 45 * time.Minute
 
 // schedulerEnv are the variables the Windows task may pass with --env.
 var schedulerEnv = map[string]bool{"OCI_ASSUME_OCI_BIN": true, "OCI_ASSUME_STATE_DIR": true, "OCI_CLI_CONFIG_FILE": true}
@@ -60,9 +68,14 @@ func newRefresh(d *deps, f *flags) *cobra.Command {
 				return err
 			}
 			ctx := cmd.Context()
+			out := cmd.OutOrStdout()
+			if background {
+				out, d.stderr = &stampWriter{w: out, now: d.now}, &stampWriter{w: d.stderr, now: d.now}
+			}
 			lr := &lazyRunner{newRunner: d.newRunner}
 			var errs []error
 			for _, name := range names {
+				var end time.Time
 				p, err := findProfile(ps, name)
 				if err == nil {
 					var a ensure.Action
@@ -71,8 +84,15 @@ func newRefresh(d *deps, f *flags) *cobra.Command {
 						LoginTimeout: loginTimeout, Now: d.now,
 					})
 					err = lr.surface(err)
+					end = sessionEndOf(p, d.now())
+					if err != nil && errors.Is(err, ocicli.ErrNeedsLogin) && !end.IsZero() && !d.now().Before(end) {
+						err = fmt.Errorf("session reached its maximum length at %s: %w", clock(end, d.now()), err)
+					}
 					if err == nil {
-						fmt.Fprintf(cmd.OutOrStdout(), "%s: %s\n", name, okText(a))
+						fmt.Fprintf(out, "%s: %s\n", name, okText(a))
+						if endingSoon(end, d.now()) {
+							fmt.Fprintf(d.stderr, "oci-assume: %s\n", endWarning(name, end, d.now()))
+						}
 					}
 				}
 				if err != nil {
@@ -82,7 +102,7 @@ func newRefresh(d *deps, f *flags) *cobra.Command {
 				if ctx.Err() != nil {
 					return ctx.Err()
 				}
-				if serr := recordResult(ctx, d, name, err, background); serr != nil {
+				if serr := recordResult(ctx, d, name, err, background, end); serr != nil {
 					fmt.Fprintf(d.stderr, "oci-assume: warning: could not record state: %v\n", serr)
 				}
 			}
@@ -125,29 +145,95 @@ func okText(a ensure.Action) string {
 	return string(a)
 }
 
-// recordResult writes LastResult; in background mode it notifies a needed login at most once per 24h.
-// Notify runs outside the state lock, then Notified is stamped in a second update.
-func recordResult(ctx context.Context, d *deps, name string, err error, background bool) error {
+// recordResult writes LastResult; in background mode it notifies a needed login at most once per 24h,
+// and a coming session end once per session. Notify runs outside the state lock, then is stamped.
+func recordResult(ctx context.Context, d *deps, name string, err error, background bool, end time.Time) error {
 	now := d.now()
-	notify := false
+	var body string
 	if serr := updateState(ctx, func(s *state.State) {
-		r := state.Result{At: now, OK: err == nil, Notified: s.LastResult[name].Notified, Background: background}
+		prev := s.LastResult[name]
+		r := state.Result{At: now, OK: err == nil, Notified: prev.Notified, EndWarned: prev.EndWarned, Background: background}
 		if err != nil {
 			r.Msg = err.Error()
 		}
-		notify = background && errors.Is(err, ocicli.ErrNeedsLogin) && now.Sub(r.Notified) >= notifyEvery
+		switch {
+		case !background:
+		case errors.Is(err, ocicli.ErrNeedsLogin) && now.Sub(r.Notified) >= notifyEvery:
+			body = fmt.Sprintf("%s: session expired; run: oci-assume login %s", name, name)
+		case err == nil && endingSoon(end, now) && !r.EndWarned.Equal(end):
+			body = endWarning(name, end, now)
+		}
 		s.LastResult[name] = r
-	}); serr != nil || !notify {
+	}); serr != nil || body == "" {
 		return serr
 	}
-	body := fmt.Sprintf("%s: session expired; run: oci-assume login %s", name, name)
 	if nerr := d.notifier.Notify("oci-assume", body); nerr != nil {
 		fmt.Fprintf(d.stderr, "oci-assume: warning: notify: %v\n", nerr)
 		return nil
 	}
 	return updateState(ctx, func(s *state.State) {
 		r := s.LastResult[name]
-		r.Notified = now
+		if err == nil {
+			r.EndWarned = end
+		} else {
+			r.Notified = now
+		}
 		s.LastResult[name] = r
 	})
+}
+
+// sessionEndOf is p's hard session end from its token, or zero when unknown.
+func sessionEndOf(p ociconfig.Profile, now time.Time) time.Time {
+	if !p.IsSession() {
+		return time.Time{}
+	}
+	info, err := token.Read(p.SecurityTokenFile, now)
+	if err != nil {
+		return time.Time{}
+	}
+	return info.SessionEnd
+}
+
+func endingSoon(end, now time.Time) bool {
+	left := end.Sub(now)
+	return !end.IsZero() && left > 0 && left <= sessionWarn
+}
+
+func endWarning(name string, end, now time.Time) string {
+	return fmt.Sprintf("%s: session ends at %s (in %s) and cannot be refreshed past that; run: oci-assume login %s",
+		name, clock(end, now), shell.FormatRemaining(end.Sub(now)), name)
+}
+
+// clock is t in local time, with the date only when it is not today.
+func clock(t, now time.Time) string {
+	t, now = t.Local(), now.Local()
+	if y, m, dd := t.Date(); y == now.Year() && m == now.Month() && dd == now.Day() {
+		return t.Format("15:04")
+	}
+	return t.Format("Jan 2 15:04")
+}
+
+// stampWriter prefixes each line with the local time, for the background log.
+type stampWriter struct {
+	w   io.Writer
+	now func() time.Time
+	mid bool
+}
+
+func (s *stampWriter) Write(b []byte) (int, error) {
+	var buf bytes.Buffer
+	for _, line := range bytes.SplitAfter(b, []byte("\n")) {
+		if len(line) == 0 {
+			continue
+		}
+		if !s.mid {
+			buf.WriteString(s.now().Format("2006-01-02 15:04:05 "))
+		}
+		buf.Write(line)
+		s.mid = line[len(line)-1] != '\n'
+	}
+	if _, err := s.w.Write(buf.Bytes()); err != nil {
+		return 0, err
+	}
+	return len(b), nil
 }

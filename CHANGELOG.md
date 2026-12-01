@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.2.2] - 2026-12-01
+
+### Added
+- Session end warning: OCI sessions have a hard maximum length (`sess_exp`) that no refresh can pass. `status` and the assume line now show when it ends, and the background job notifies once, 45 minutes before.
+- Background log lines (`~/Library/Logs/oci-assume.log`) start with a timestamp.
+
+### Changed
+- A refresh that fails because the session reached its maximum length now says so, instead of a plain "session expired".
+
 ## [1.2.1] - 2026-11-11
 
 ### Fixed
