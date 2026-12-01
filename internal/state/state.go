@@ -18,6 +18,8 @@ type Result struct {
 	OK       bool      `json:"ok"`
 	Msg      string    `json:"msg"`
 	Notified time.Time `json:"notified"`
+	// EndWarned is the session end last warned about, so each session warns once.
+	EndWarned time.Time `json:"end_warned,omitzero"`
 	// Background is set only by `refresh --background`, i.e. the scheduled job.
 	Background bool `json:"background,omitempty"`
 }

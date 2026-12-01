@@ -81,3 +81,20 @@ func TestTrailingNewline(t *testing.T) {
 		t.Fatalf("got %+v, %v", info, err)
 	}
 }
+
+func TestSessionEnd(t *testing.T) {
+	now := time.Now()
+	exp := strconv.FormatInt(now.Add(time.Hour).Unix(), 10)
+	cases := map[string]time.Time{
+		`{"exp":` + exp + `,"sess_exp":"Thu, 12 Nov 2026 12:11:51 UTC"}`: time.Date(2026, 11, 12, 12, 11, 51, 0, time.UTC),
+		`{"exp":` + exp + `,"sess_exp":1790000000}`:                      time.Unix(1790000000, 0),
+		`{"exp":` + exp + `,"sess_exp":"soon"}`:                          {},
+		`{"exp":` + exp + `}`:                                            {},
+	}
+	for payload, want := range cases {
+		info, err := Read(write(t, mk(payload), 0o600), now)
+		if err != nil || !info.Valid || !info.SessionEnd.Equal(want) {
+			t.Errorf("%s: got %+v, %v; want end %v", payload, info, err, want)
+		}
+	}
+}

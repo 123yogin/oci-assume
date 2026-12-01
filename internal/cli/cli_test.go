@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -884,5 +885,66 @@ func TestAssumeInsecureTokenFix(t *testing.T) {
 	}
 	if code := e.eval("dev"); code != 4 || !strings.Contains(e.stderr.String(), "fix: chmod 600 "+e.tokPath) {
 		t.Fatalf("exit %d stderr %q", code, e.stderr.String())
+	}
+}
+
+// tokenEnd writes a token with the given lifetime and a hard sess_exp in OCI's RFC 1123 form.
+func (e *env) tokenEnd(remaining, end time.Duration) {
+	e.t.Helper()
+	now := time.Now()
+	pl := base64.RawURLEncoding.EncodeToString([]byte(fmt.Sprintf(`{"exp":%d,"sess_exp":%q}`,
+		now.Add(remaining).Unix(), now.Add(end).UTC().Format(time.RFC1123))))
+	if err := os.WriteFile(e.tokPath, []byte("aGVhZA."+pl+".c2ln"), 0o600); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
+func TestRefreshWarnsBeforeSessionEnd(t *testing.T) {
+	e := setup(t, "ok")
+	e.tokenEnd(59*time.Minute, 20*time.Minute)
+	for i := 0; i < 2; i++ {
+		if code := e.run("refresh", "dev", "--background"); code != 0 {
+			t.Fatalf("run %d: exit %d: %s", i, code, e.stderr.String())
+		}
+	}
+	if !strings.Contains(e.stderr.String(), "session ends at") || e.notes.n != 1 {
+		t.Fatalf("notified %d, stderr %q", e.notes.n, e.stderr.String())
+	}
+	if !regexp.MustCompile(`^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d dev: ok`).MatchString(e.stdout.String()) {
+		t.Fatalf("background line not stamped: %q", e.stdout.String())
+	}
+	e.run("refresh", "dev")
+	if e.notes.n != 1 || !strings.Contains(e.stderr.String(), "session ends at") {
+		t.Fatalf("foreground: notified %d, stderr %q", e.notes.n, e.stderr.String())
+	}
+	if regexp.MustCompile(`^\d{4}-`).MatchString(e.stdout.String()) {
+		t.Fatalf("foreground line stamped: %q", e.stdout.String())
+	}
+}
+
+func TestRefreshNoWarningFarFromSessionEnd(t *testing.T) {
+	e := setup(t, "ok")
+	e.tokenEnd(59*time.Minute, 3*time.Hour)
+	if code := e.run("refresh", "dev", "--background"); code != 0 || e.notes.n != 0 || strings.Contains(e.stderr.String(), "session ends") {
+		t.Fatalf("exit %d notified %d stderr %q", code, e.notes.n, e.stderr.String())
+	}
+}
+
+func TestRefreshPastSessionEndSaysWhy(t *testing.T) {
+	e := setup(t, "expired")
+	e.tokenEnd(-time.Minute, -time.Minute)
+	if code := e.run("refresh", "dev", "--background"); code != 2 || !strings.Contains(e.stderr.String(), "maximum length") {
+		t.Fatalf("exit %d stderr %q", code, e.stderr.String())
+	}
+	if s, _ := state.Load(); !strings.Contains(s.LastResult["dev"].Msg, "maximum length") {
+		t.Fatalf("LastResult %+v", s.LastResult["dev"])
+	}
+}
+
+func TestStatusShowsSessionEnd(t *testing.T) {
+	e := setup(t, "ok")
+	e.tokenEnd(59*time.Minute, 2*time.Hour)
+	if code := e.run("status"); code != 0 || !strings.Contains(e.stdout.String(), "session ends") {
+		t.Fatalf("exit %d:\n%s", code, e.stdout.String())
 	}
 }

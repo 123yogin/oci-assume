@@ -54,7 +54,7 @@ oci-assume                    # pick a profile, then a region (or: oci-assume de
 oci iam region list           # no --profile, no --auth
 ```
 
-Sessions stay fresh in the background; you only log in through the browser again after Oracle's 24-hour limit.
+Sessions stay fresh in the background; you only log in through the browser again when the session reaches its maximum length, and oci-assume warns you before that.
 
 ## Advanced / manual setup
 
@@ -129,11 +129,12 @@ If `setup` installed the OCI CLI, `uninstall` prints its removal command too, bu
 | Prompt segment | No built-in prompt segment (as far as its docs show) | `oci-assume prompt`, no network calls |
 | Opens the web console | Yes | Not yet |
 | How credentials are produced | Its own credential process | The official `oci` CLI; oci-assume never writes tokens or keys |
-| Session ceiling | Set by AWS | Oracle's 24-hour refresh window; one browser login per day |
+| Session ceiling | Set by AWS | Set by the tenancy's identity domain (often 24 hours, sometimes less); warned 45 minutes ahead |
 
 ## Limits
 
-- A session can be refreshed for 24 hours after the browser login. After that you log in again.
+- A session can be refreshed only until its maximum length, set by your tenancy's identity domain (often 24 hours, sometimes much less). `status` and the assume line show when it ends, and the background job notifies you 45 minutes before; then you log in again.
+- A token also cannot be refreshed after it expires, so a Mac asleep for longer than the token's life (usually 60 minutes) needs a browser login on wake.
 - Programs that are already running do not pick up a refreshed token.
 - Terraform needs `auth = "SecurityToken"`; long jobs should use API keys or instance or resource principals.
 - bash in POSIX mode and `sh` are not supported.

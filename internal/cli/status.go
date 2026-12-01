@@ -21,6 +21,8 @@ type statusRow struct {
 	Session          bool   `json:"session"`
 	Expires          string `json:"expires"`
 	RemainingSeconds int64  `json:"remaining_seconds"`
+	SessionEnds      string `json:"session_ends,omitempty"` // hard limit; refresh cannot pass it
+	endsText         string
 	Active           bool   `json:"active"`
 }
 
@@ -51,6 +53,10 @@ func newStatus(d *deps) *cobra.Command {
 					if rem := info.Remaining(now); err == nil && rem > 0 {
 						r.Expires = info.Expiry.UTC().Format(time.RFC3339)
 						r.RemainingSeconds = int64(rem / time.Second)
+						if info.SessionEnd.After(now) {
+							r.SessionEnds = info.SessionEnd.UTC().Format(time.RFC3339)
+							r.endsText = clock(info.SessionEnd, now)
+						}
 					}
 				}
 				rows = append(rows, r)
@@ -85,7 +91,11 @@ func rowExpires(r statusRow) string {
 	if !r.Session || r.RemainingSeconds <= 0 {
 		return "—"
 	}
-	return expiresText(time.Duration(r.RemainingSeconds) * time.Second)
+	s := expiresText(time.Duration(r.RemainingSeconds) * time.Second)
+	if r.endsText != "" {
+		s += " (session ends " + r.endsText + ")"
+	}
+	return s
 }
 
 // rowState: an expired session shows its fix command even when active.
