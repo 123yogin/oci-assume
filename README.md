@@ -1,150 +1,168 @@
 # oci-assume
 
+Switch Oracle Cloud Infrastructure CLI profiles in your shell and keep session tokens refreshed automatically in the background.
+
 [![CI](https://github.com/123yogin/oci-assume/actions/workflows/ci.yml/badge.svg)](https://github.com/123yogin/oci-assume/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/123yogin/oci-assume)](https://github.com/123yogin/oci-assume/releases/latest)
+[![E2E](https://github.com/123yogin/oci-assume/actions/workflows/e2e.yml/badge.svg)](https://github.com/123yogin/oci-assume/actions/workflows/e2e.yml)
+[![Release](https://github.com/123yogin/oci-assume/actions/workflows/release.yml/badge.svg)](https://github.com/123yogin/oci-assume/actions/workflows/release.yml)
+[![Release Version](https://img.shields.io/github/v/release/123yogin/oci-assume)](https://github.com/123yogin/oci-assume/releases/latest)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 
-**Switch OCI CLI profiles and never refresh a session token by hand again.** Like Granted's `assume` for AWS, but for Oracle Cloud.
+## Features
 
-![oci-assume demo: pick a profile, it refreshes without a browser, switch region](docs/demo.gif)
+- **Interactive profile and region picker**: Fuzzy-filter OCI config profiles and override regions (`-r` / `-R`) with built-in commercial region candidates and `+ New profile` onboarding (`internal/picker`, `internal/regions`, `internal/cli/assume.go`).
+- **Safe parent-shell integration**: Generates static shell hooks (`oci-assume init`) for `zsh`, `bash`, `fish`, and PowerShell (`pwsh`) that evaluate `export` / `unset` statements in the current shell only when `OCI_ASSUME_EVAL=1` and the binary exits `0` (`internal/shell`, `internal/cli/root.go`).
+- **Proactive session refresh and browser login**: Parses JWT `exp` and `sess_exp` claims locally without touching private keys, refreshes sessions via `oci session refresh` before expiry (default `10m` threshold), and falls back to `oci session authenticate` in interactive terminals (`internal/ensure`, `internal/token`, `internal/ocicli`).
+- **Cross-platform background scheduler and self-healing**: Installs a 30-minute background refresh job using `launchd` (macOS), `systemd --user` timers with `crontab` fallback (Linux), or Windows Task Scheduler via the windowless `oci-assume-bg.exe` binary (`cmd/oci-assume-bg`), and automatically repairs missing consented jobs (`internal/refresher`, `internal/setup/selfheal.go`).
+- **Desktop notifications**: Alerts users via `osascript` (macOS), `notify-send` (Linux), or PowerShell toast notifications (Windows) when a session expires or reaches its hard session limit within 45 minutes, throttled per profile (`internal/notify`, `internal/cli/refresh.go`).
+- **Zero-subprocess shell prompt segment**: `oci-assume prompt` reads the config and token locally with zero network or `oci` subprocess calls, supports `--json`, and optionally triggers a rate-limited detached refresh with `--tick` (`internal/cli/prompt.go`, `internal/cli/tick.go`).
+- **Guided setup, diagnostics, and clean removal**: `oci-assume setup` automates CLI checks, atomic shell startup edits, scheduler installation, and initial login (`--dry-run` and `--yes` supported); `oci-assume doctor` verifies permissions (`0600` on Unix), hooks, receipts, and scheduler state; `oci-assume uninstall [--purge]` cleanly reverts setup changes (`internal/setup`, `internal/cli/doctor.go`).
+- **Concurrency locking and security boundaries**: Uses per-profile advisory file locks (`gofrs/flock`), rejects group/world-readable token or key files on Unix, makes no direct network calls or telemetry, and ships keyless Cosign-signed releases with SBOMs and SHA-256 checksums (`internal/lock`, `.goreleaser.yaml`, `SECURITY.md`).
 
-## Install
+## Tech Stack
 
-One command per OS. It installs `oci-assume`, then runs `oci-assume setup`, which offers each step and asks before changing anything:
+- **Language**: Go `1.27` (`go.mod`)
+- **CLI & Terminal UI**: `github.com/spf13/cobra`, `github.com/sahilm/fuzzy`, `github.com/charmbracelet/x/ansi`, `golang.org/x/term`, `golang.org/x/sys`
+- **Concurrency & Testing**: `github.com/gofrs/flock` (advisory file locking), `github.com/creack/pty` (PTY terminal tests)
+- **External CLI Integration**: Oracle Cloud Infrastructure CLI (`oci`) for `session refresh` and `session authenticate`
+- **Supported Shells & Schedulers**: `zsh`, `bash`, `fish`, `pwsh`; `launchd`, `systemd`, `cron`, Windows Task Scheduler (`schtasks`)
+- **Build, CI & Supply Chain**: `Makefile`, GoReleaser v2, Cosign, Syft (SBOM), `golangci-lint` v2, `govulncheck`, Docker (multi-shell integration container)
 
-- installs the OCI CLI if it is missing;
-- adds the shell hook to your shell's startup file;
-- turns on background refresh;
-- creates your first session profile through the browser.
+## Architecture
 
-**macOS / Linux**
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/123yogin/oci-assume/main/install.sh | sh
+```mermaid
+flowchart TD
+    Shell["Shell Hook - zsh, bash, fish, pwsh"] -->|OCI_ASSUME_EVAL=1| CLI["cmd/oci-assume CLI"]
+    CLI -->|Interactive filter| Picker["internal/picker and internal/regions"]
+    CLI -->|Read profiles| Config["internal/ociconfig - OCI config"]
+    CLI -->|Read JWT exp and sess_exp| Token["internal/token - session token"]
+    CLI -->|Acquire profile lock| Lock["internal/lock - flock"]
+    CLI -->|Validate, refresh, or login| Ensure["internal/ensure state machine"]
+    Ensure -->|Exec oci session| OCICLI["internal/ocicli - oci binary"]
+    CLI -->|Emit shell exports| Shell
+    CLI -->|Record timestamps and results| State["internal/state - state.json"]
+    Scheduler["OS Scheduler - launchd, systemd, cron, Task Scheduler"] -->|Every 30m| BgRefresh["refresh --all --background"]
+    BgRefresh --> Ensure
+    BgRefresh -->|Expired or ending soon| Notify["internal/notify - desktop alert"]
+    Prompt["Prompt Helper - prompt --tick"] -->|Read-only check and detached tick| Token
 ```
 
-**Windows (PowerShell, no admin needed)**
+## Project Structure
+
+```text
+.
+├── cmd/
+│   ├── oci-assume/          # Main CLI entrypoint
+│   └── oci-assume-bg/       # Windowless background wrapper for Windows Task Scheduler
+├── internal/
+│   ├── cli/                 # Cobra commands: assume, status, refresh, login, prompt, setup, doctor, daemon, init, uninstall
+│   ├── ensure/              # Session validation, refresh, and browser login state machine
+│   ├── lock/                # Per-profile advisory file locks
+│   ├── notify/              # OS-native desktop notification dispatchers
+│   ├── ocicli/              # Subprocess wrapper around the official oci binary
+│   ├── ociconfig/           # Read-only parser for ~/.oci/config
+│   ├── picker/              # Interactive fuzzy profile and region TUI picker
+│   ├── procattr/            # OS-specific child process attributes
+│   ├── refresher/           # Scheduler backends (launchd, systemd, cron, schtasks) and templates
+│   ├── regions/             # Built-in OCI commercial region list and merging
+│   ├── setup/               # Idempotent onboarding, receipt tracking, and self-heal logic
+│   ├── shell/               # Embedded shell hooks (zsh, bash, fish, pwsh), export formatting, and prompt formatting
+│   ├── state/               # Atomic persistence for state.json
+│   ├── token/               # Read-only JWT expiry parser and Unix permission checks
+│   └── testutil/            # Fake oci binary and test helpers
+├── docs/                    # Architecture, prompt integration, limits, and demo.gif
+├── packaging/               # Linux deb/rpm post-install script
+├── test/                    # E2E, installer, and Dockerized multi-shell integration tests
+├── .github/workflows/       # ci.yml, e2e.yml, and release.yml
+├── install.sh               # Checksum-verified macOS/Linux installer
+├── install.ps1              # Checksum-verified Windows PowerShell installer
+├── Makefile                 # Local build and test targets
+├── go.mod                   # Go module and dependency manifest
+└── .goreleaser.yaml         # Cross-platform build, signing, SBOM, and package config
+```
+
+## Run Locally
+
+### Install a Release or Build from Source
+
+```sh
+# macOS / Linux installer (downloads release, verifies SHA-256 checksum, runs setup)
+curl -fsSL https://raw.githubusercontent.com/123yogin/oci-assume/main/install.sh | sh
+
+# Homebrew (macOS)
+brew install --cask 123yogin/tap/oci-assume
+
+# Go install
+go install github.com/123yogin/oci-assume/cmd/oci-assume@latest
+
+# Build from a local clone
+make build
+```
+
+Windows (PowerShell, no admin required):
 
 ```powershell
 irm https://raw.githubusercontent.com/123yogin/oci-assume/main/install.ps1 | iex
 ```
 
-**Package managers**: install, then run `oci-assume setup`.
-
-| Tool | Install |
-|---|---|
-| Homebrew (macOS) | `brew install --cask 123yogin/tap/oci-assume` |
-| deb / rpm | download from the [latest release](https://github.com/123yogin/oci-assume/releases/latest), then `sudo apt install ./oci-assume_*.deb` or `sudo dnf install ./oci-assume-*.rpm` |
-| Go | `go install github.com/123yogin/oci-assume/cmd/oci-assume@latest` |
-
-Then open a new terminal and run `oci-assume`. Re-running `oci-assume setup` is safe: finished steps show `✓ already set up`. Check everything with `oci-assume doctor`.
-
-`setup --dry-run` prints the plan without changing anything. Without a terminal (or with `CI` set) it needs `--yes`, and then applies only the shell hook and background refresh. `--no-shell`, `--no-background`, `--no-oci-cli`, `--no-login` and `--shell zsh|bash|fish|pwsh` narrow it.
-
-## Use it
+### Everyday Commands
 
 ```sh
-oci-assume                    # pick a profile, then a region (or: oci-assume dev)
-oci iam region list           # no --profile, no --auth
+./oci-assume setup                     # Guided setup: OCI CLI check, shell hook, background job, first login
+./oci-assume setup --dry-run           # Preview setup changes without modifying files
+./oci-assume doctor                    # Verify OCI CLI, config, 0600 permissions, hook, receipt, and scheduler
+./oci-assume status                    # List profiles, regions, and token/session expiry (--json supported)
+./oci-assume                           # Launch interactive profile and region picker (requires shell hook)
+./oci-assume dev -r us-phoenix-1       # Assume profile 'dev' with an exported region override
+./oci-assume --unset                   # Clear OCI_CLI_PROFILE, OCI_CLI_AUTH, and OCI_CLI_REGION
+./oci-assume refresh --all             # Refresh sessions assumed in the last 24 hours
+./oci-assume daemon status             # Check background refresh scheduler status
+./oci-assume uninstall --purge         # Remove shell hook, scheduler job, receipt, and state directory
 ```
 
-Sessions stay fresh in the background; you only log in through the browser again when the session reaches its maximum length, and oci-assume warns you before that.
-
-## Advanced / manual setup
-
-`setup` only automates these steps. To do them by hand instead:
-
-1. **Shell hook.** Add one line to your startup file. A program can't change your shell's environment on its own, so this small function is what lets `oci-assume` set `OCI_CLI_PROFILE` for you.
-
-   | Shell | Line | File |
-   |---|---|---|
-   | zsh | `eval "$(oci-assume init zsh)"` | `~/.zshrc` |
-   | bash | `eval "$(oci-assume init bash)"` | `~/.bashrc` |
-   | fish | `oci-assume init fish \| source` | `~/.config/fish/config.fish` |
-   | PowerShell | `oci-assume init pwsh \| Out-String \| Invoke-Expression` | `$PROFILE.CurrentUserAllHosts` (run `Set-ExecutionPolicy RemoteSigned -Scope CurrentUser` first if scripts are blocked) |
-
-2. **Log in once:** `oci session authenticate --profile-name dev --region us-ashburn-1`.
-3. **Background refresh:** `oci-assume daemon install` (and `daemon uninstall` / `daemon status`).
-
-## Commands
-
-| Command | What it does |
-|---|---|
-| `oci-assume [profile]` | Pick a profile (or name one), make sure its session is valid, and set the OCI variables in this shell. After the picker, a region step lists the profile's own region first (`● default`; Enter keeps it), then regions from your other profiles and `$OCI_CLI_REGION`, then every OCI commercial region. Type to filter; Esc cancels. A named profile skips it. |
-| `oci-assume -r <region> [profile]` | Same, overriding the profile's region and skipping the region step. Tab completes the region (`-r us-<Tab>`). |
-| `oci-assume -R <profile>` | Show the region step for a named profile too (`--pick-region`). Needs a terminal (exit 4 without one). Tab completes profile names. |
-| `oci-assume --unset` | Clear `OCI_CLI_PROFILE`, `OCI_CLI_AUTH` and `OCI_CLI_REGION`. |
-| `eval "$(oci-assume --shell bash <profile>)"` | Use from a script, without the hook. `--shell` takes `zsh`, `bash`, `fish` or `pwsh`. |
-| `oci-assume status [--json]` | Show every profile's region and session expiry. An overridden region on the active profile shows as `us-phoenix-1 (override)`. |
-| `oci-assume refresh [profile]` | Refresh a session. Defaults to `$OCI_CLI_PROFILE`. |
-| `oci-assume refresh --all [--background]` | Refresh every profile assumed in the last 24 hours. `--background` never opens a browser; it sends a notification instead. |
-| `oci-assume login <profile>` | Force a browser login (`oci session authenticate`). |
-| `oci-assume prompt [--json]` | Print the active profile and time left, for shell prompts, with the region when it is overridden (`prodcorp us-phoenix-1 52m`). |
-| `oci-assume setup [--yes] [--dry-run]` | Install the OCI CLI, shell hook and background refresh, then log in. Asks before each step. |
-| `oci-assume uninstall [--purge]` | Undo everything `setup` changed. `--purge` also deletes the state directory and log. |
-| `oci-assume daemon install\|uninstall\|status` | Manage the background refresh job by hand (every 30 minutes). |
-| `oci-assume init zsh\|bash\|fish\|pwsh` | Print the shell hook. |
-| `oci-assume doctor` | Check the `oci` CLI, config, file permissions, shell hook, setup receipt, background job and (Windows) execution policy. |
-| `oci-assume version` | Print the version. |
-| `oci-assume completion <shell>` | Generate shell completions. |
-
-Flags available on every command: `--threshold <duration>` (refresh when less than this remains; default `10m`, or set `OCI_ASSUME_THRESHOLD`) and `--login-timeout <duration>` (how long to wait for the browser login; default `5m`).
-
-## Uninstall
+Without installing the shell hook, evaluate exports explicitly for your shell:
 
 ```sh
-oci-assume uninstall           # add --purge to also delete the state directory and log
+eval "$(./oci-assume --shell bash dev)"
 ```
 
-It removes the shell hook blocks, the background job and the setup receipt, and is safe to run twice. Then remove the binary with the tool you installed it with (`uninstall` prints the commands):
+### Run Tests and Linters
 
-- Homebrew: `brew uninstall --cask oci-assume`. Upgrades keep the background agent; `brew uninstall --zap --cask oci-assume` also unloads it if you skipped `oci-assume uninstall`
-- Windows (`install.ps1`): delete `%LOCALAPPDATA%\Programs\oci-assume` and remove it from your user PATH
-- deb/rpm: `sudo apt remove oci-assume` or `sudo dnf remove oci-assume`
-- curl: `rm ~/.local/bin/oci-assume` (or the file in `$OCI_ASSUME_INSTALL_DIR`)
-- Go: `rm "$(go env GOPATH)/bin/oci-assume"`
+```sh
+make test                              # Run all Go unit tests with race detector (go test ./... -race)
+make shell-test                        # Run zsh, bash, fish, and pwsh integration tests in Docker
+make install-test                      # Test install.sh checksum and setup handoff locally
+pwsh -NoProfile -File test/install/test.ps1   # Test install.ps1 on PowerShell (or: make install-test-ps)
+golangci-lint run                      # Optional local lint check using .golangci.yml
+```
 
-If `setup` installed the OCI CLI, `uninstall` prints its removal command too, but never runs it. Your `~/.oci` config, keys and tokens are left untouched.
+### Environment Variables
 
-## Prompt
+No `.env` file is required. Optional overrides read at runtime:
 
-`oci-assume prompt` reads your config and token file only. It never runs `oci`, so it is safe to call on every prompt. Ready-made snippets for zsh, bash, fish, PowerShell, Starship and oh-my-posh are in [docs/prompt.md](docs/prompt.md).
-
-## Comparison with Granted
-
-| | Granted (`assume`) | oci-assume |
+| Variable | Purpose | Example |
 |---|---|---|
-| Cloud | AWS | Oracle Cloud Infrastructure |
-| Sets credentials in the current shell | Yes, through a shell function | Yes, through a shell function |
-| Interactive profile picker | Yes | Yes |
-| Handles browser SSO login | Yes | Yes, through `oci session authenticate` |
-| Refreshes before expiry | When you assume | When you assume, and in the background |
-| Background refresh job | No daemon; re-assumed on demand (shell recipe available) | Yes: launchd, systemd user timer (cron fallback) or Task Scheduler |
-| Prompt segment | No built-in prompt segment (as far as its docs show) | `oci-assume prompt`, no network calls |
-| Opens the web console | Yes | Not yet |
-| How credentials are produced | Its own credential process | The official `oci` CLI; oci-assume never writes tokens or keys |
-| Session ceiling | Set by AWS | Set by the tenancy's identity domain (often 24 hours, sometimes less); warned 45 minutes ahead |
+| `OCI_CLI_CONFIG_FILE` | Path to OCI config file (default `~/.oci/config`) | `/path/to/oci/config` |
+| `OCI_ASSUME_OCI_BIN` | Explicit path to the `oci` CLI binary | `/usr/local/bin/oci` |
+| `OCI_ASSUME_STATE_DIR` | Override state and lock directory | `/path/to/oci-assume-state` |
+| `OCI_ASSUME_THRESHOLD` | Refresh threshold duration (default `10m`) | `15m` |
+| `OCI_ASSUME_INSTALL_DIR` | Target directory for `install.sh` / `install.ps1` | `/path/to/bin` |
+| `OCI_ASSUME_VERSION` | Release tag override for `install.ps1` | `v1.2.0` |
+| `OCI_ASSUME_NO_SETUP` | Set non-empty to skip `setup` after `install.sh` / `install.ps1` | `1` |
+| `OCI_ASSUME_YES` | Set non-empty to pass `--yes` from `install.ps1` | `1` |
 
-## Limits
+Runtime shell variables managed by the hook and CLI: `OCI_CLI_PROFILE`, `OCI_CLI_AUTH`, `OCI_CLI_REGION`, `OCI_ASSUME_EVAL`, and `OCI_ASSUME_SHELL`.
 
-- A session can be refreshed only until its maximum length, set by your tenancy's identity domain (often 24 hours, sometimes much less). `status` and the assume line show when it ends, and the background job notifies you 45 minutes before; then you log in again.
-- A token also cannot be refreshed after it expires, so a Mac asleep for longer than the token's life (usually 60 minutes) needs a browser login on wake.
-- Programs that are already running do not pick up a refreshed token.
-- Terraform needs `auth = "SecurityToken"`; long jobs should use API keys or instance or resource principals.
-- bash in POSIX mode and `sh` are not supported.
+## Screenshots
 
-Details and workarounds: [docs/limits.md](docs/limits.md). How the pieces fit together: [docs/how-it-works.md](docs/how-it-works.md).
-
-## Security
-
-oci-assume never reads or writes private keys, never writes tokens (it only reads a token's expiry), makes no network calls of its own and has no telemetry. See [SECURITY.md](SECURITY.md) to report a vulnerability or verify a release.
-
-## Contributing
-
-Issues and pull requests are welcome. Start with [CONTRIBUTING.md](CONTRIBUTING.md). Everyone taking part is expected to follow the [Code of Conduct](CODE_OF_CONDUCT.md).
+![oci-assume demo: pick a profile, refresh without a browser, and switch region](docs/demo.gif)
 
 ## License
 
-Apache-2.0. See [LICENSE](LICENSE).
+Apache-2.0 — see [LICENSE](LICENSE).
 
-Built by [Yogin Parmar](https://github.com/123yogin), who also builds [DailyBudget](https://dailybudget.dpdns.org), a privacy-first budgeting app with no internet permission.
+---
+
+**Further documentation**: [How it works](docs/how-it-works.md) · [Shell prompt snippets](docs/prompt.md) · [Limits & edge cases](docs/limits.md) · [Security policy](SECURITY.md) · [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md)
+
+Built by [Yogin Parmar](https://github.com/123yogin), who also builds [DailyBudget](https://dailybudget.dpdns.org).
